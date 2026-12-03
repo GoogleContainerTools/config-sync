@@ -118,7 +118,7 @@ github.com/docker/cli/cli/config/types
 ## explicit; go 1.21
 github.com/docker/docker-credential-helpers/client
 github.com/docker/docker-credential-helpers/credentials
-# github.com/elliotchance/orderedmap/v2 v2.7.0
+# github.com/elliotchance/orderedmap/v2 v2.8.0
 ## explicit; go 1.18
 github.com/elliotchance/orderedmap/v2
 # github.com/emicklei/go-restful/v3 v3.12.2
