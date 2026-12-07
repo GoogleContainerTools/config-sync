@@ -16,7 +16,12 @@ package controllers
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"maps"
+	"slices"
+	"strings"
 
 	"github.com/GoogleContainerTools/config-sync/pkg/api/configsync"
 	"github.com/GoogleContainerTools/config-sync/pkg/api/configsync/v1beta1"
@@ -209,6 +214,46 @@ func GetSecretKeys(ctx context.Context, c client.Client, sRef types.NamespacedNa
 // getSecret secret using provided namespace and name.
 func getSecret(ctx context.Context, c client.Client, sRef types.NamespacedName, secret *corev1.Secret) error {
 	return c.Get(ctx, sRef, secret)
+}
+
+// secretHashLength is the number of hex characters kept from each Secret's
+// SHA-256. Enough to detect a change, short enough not to be useful for
+// confirming a guessed credential.
+const secretHashLength = 16
+
+// secretContentHash returns a truncated SHA-256 of the Secret's type and data.
+// Metadata is excluded, so only a content change alters the hash.
+func secretContentHash(secret *corev1.Secret) string {
+	h := sha256.New()
+	h.Write([]byte(fmt.Sprintf("%d:%s", len(secret.Type), secret.Type)))
+	for _, key := range slices.Sorted(maps.Keys(secret.Data)) {
+		value := secret.Data[key]
+		h.Write([]byte(fmt.Sprintf("%d:%s%d:", len(key), key, len(value))))
+		h.Write(value)
+	}
+	return hex.EncodeToString(h.Sum(nil))[:secretHashLength]
+}
+
+// secretHashes returns the content hashes of the named Secrets in the given
+// namespace, joined by commas, for use as the AuthSecretHashAnnotationKey
+// annotation. Empty names and missing Secrets are skipped.
+func (r *reconcilerBase) secretHashes(ctx context.Context, namespace string, names ...string) (string, error) {
+	var hashes []string
+	for _, name := range names {
+		if name == "" {
+			continue
+		}
+		key := client.ObjectKey{Namespace: namespace, Name: name}
+		secret := &corev1.Secret{}
+		if err := getSecret(ctx, r.client, key, secret); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			return "", NewObjectOperationErrorWithKey(err, secret, OperationGet, key)
+		}
+		hashes = append(hashes, secretContentHash(secret))
+	}
+	return strings.Join(hashes, ","), nil
 }
 
 // SkipForAuth returns true if the passed auth is either 'none' or 'gcenode',
