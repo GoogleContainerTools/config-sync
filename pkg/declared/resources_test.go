@@ -22,12 +22,15 @@ import (
 	"github.com/GoogleContainerTools/config-sync/pkg/core"
 	"github.com/GoogleContainerTools/config-sync/pkg/core/k8sobjects"
 	"github.com/GoogleContainerTools/config-sync/pkg/metrics"
+	"github.com/GoogleContainerTools/config-sync/pkg/status"
 	"github.com/GoogleContainerTools/config-sync/pkg/syncer/reconcile"
+	"github.com/GoogleContainerTools/config-sync/pkg/testing/testerrors"
 	"github.com/GoogleContainerTools/config-sync/pkg/testing/testmetrics"
 	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"sigs.k8s.io/cli-utils/pkg/common"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -68,6 +71,64 @@ func TestUpdateDeclared(t *testing.T) {
 	}
 
 	require.Equal(t, commit, dr.commit)
+}
+
+func TestUpdateDeclared_NamespaceSafeguard(t *testing.T) {
+	cmFoo := k8sobjects.ConfigMapObject(core.Name("cm"), core.Namespace("foo"))
+	cmBar := k8sobjects.ConfigMapObject(core.Name("cm"), core.Namespace("bar"))
+	detached := core.Annotation(common.LifecycleDeleteAnnotation, common.PreventDeletion)
+
+	testCases := []struct {
+		name       string
+		namespaces []client.Object
+		wantErr    status.Error
+	}{
+		{
+			// Implicit Namespaces, which are always detached, taken over by
+			// another RootSync.
+			name: "detached Namespaces no longer declared",
+			namespaces: []client.Object{
+				k8sobjects.NamespaceObject("foo", detached),
+				k8sobjects.NamespaceObject("bar", detached),
+			},
+		},
+		{
+			name: "explicit Namespaces no longer declared",
+			namespaces: []client.Object{
+				k8sobjects.NamespaceObject("foo"),
+				k8sobjects.NamespaceObject("bar"),
+			},
+			wantErr: DeleteAllNamespacesError([]string{"foo", "bar"}),
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			dr := Resources{}
+			firstObjs := append([]client.Object{cmFoo, cmBar}, tc.namespaces...)
+			_, err := dr.UpdateDeclared(context.Background(), firstObjs, "1")
+			require.NoError(t, err)
+
+			// The new commit only declares the objects in the Namespaces.
+			secondObjs := []client.Object{cmFoo, cmBar}
+			// Retry to verify the result doesn't depend on the attempt.
+			for attempt := 1; attempt <= 2; attempt++ {
+				_, err = dr.UpdateDeclared(context.Background(), secondObjs, "2")
+				testerrors.AssertEqual(t, tc.wantErr, err, "attempt %d", attempt)
+				if tc.wantErr == nil {
+					// The declared set is updated, so later commits are
+					// compared against it rather than the stale Namespaces.
+					require.Equal(t, "2", dr.commit)
+					require.ElementsMatch(t, getIDs(secondObjs), getIDs(dr.DeclaredObjects()))
+				} else {
+					// The declared set is kept, so the safeguard keeps firing
+					// until the user follows the documented steps.
+					require.Equal(t, "1", dr.commit)
+					require.ElementsMatch(t, getIDs(firstObjs), getIDs(dr.DeclaredObjects()))
+				}
+			}
+		})
+	}
 }
 
 func TestMutateImpossible(t *testing.T) {

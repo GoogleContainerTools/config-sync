@@ -17,6 +17,7 @@ package declared
 import (
 	"github.com/GoogleContainerTools/config-sync/pkg/core"
 	"github.com/GoogleContainerTools/config-sync/pkg/kinds"
+	"github.com/GoogleContainerTools/config-sync/pkg/lifecycle"
 	"github.com/GoogleContainerTools/config-sync/pkg/status"
 	"github.com/elliotchance/orderedmap/v2"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -28,23 +29,38 @@ import (
 // Returns an error if:
 // 1) previous contains more than 1 Namespace.
 // 2) current contains zero Namespaces.
-// 3) current contains no objects in any of the previous Namespaces.
+// 3) the exemption below does not apply.
 //
 // Otherwise returns nil.
 //
-// Condition 3 avoids a false positive when Namespaces are no longer declared
-// but are still in use, e.g. implicit Namespaces taken over by another
-// reconciler. A misread or empty source has no objects in them, so it is still
-// caught.
+// Exemption: no error is returned if every previous Namespace has the
+// `client.lifecycle.config.k8s.io/deletion: detach` annotation AND current
+// still declares objects in at least one of the previous Namespaces.
+//
+// This avoids a false positive when a RootSync stops declaring Namespaces that
+// it still uses, e.g. implicit Namespaces taken over by another RootSync.
+// Implicit Namespaces always have the detach annotation, and so do Namespaces
+// handed over explicitly. Detached Namespaces are never deleted by the applier,
+// so un-declaring them can't delete user data.
+//
+// The safeguard still fires when:
+//   - any previous Namespace lacks the detach annotation, because the applier
+//     would delete it. Objects left in one Namespace don't protect the others.
+//   - none of the previous Namespaces are used by current objects, e.g. a
+//     misread or empty source, which would prune every object in them.
 func deletesAllNamespaces(previous, current *orderedmap.OrderedMap[core.ID, *unstructured.Unstructured]) status.Error {
 	var previousNamespaces []string
 	var currentNamespaces []string
+	allPreviousPreventDeletion := true
 	namespacesInUse := make(map[string]struct{})
 
 	if previous != nil {
 		for pair := previous.Front(); pair != nil; pair = pair.Next() {
 			if pair.Key.GroupKind == kinds.Namespace().GroupKind() {
 				previousNamespaces = append(previousNamespaces, pair.Key.Name)
+				if pair.Value == nil || !lifecycle.HasPreventDeletion(pair.Value) {
+					allPreviousPreventDeletion = false
+				}
 			}
 		}
 	}
@@ -61,9 +77,11 @@ func deletesAllNamespaces(previous, current *orderedmap.OrderedMap[core.ID, *uns
 	if len(currentNamespaces) > 0 || len(previousNamespaces) < 2 {
 		return nil
 	}
-	for _, ns := range previousNamespaces {
-		if _, found := namespacesInUse[ns]; found {
-			return nil
+	if allPreviousPreventDeletion {
+		for _, ns := range previousNamespaces {
+			if _, found := namespacesInUse[ns]; found {
+				return nil
+			}
 		}
 	}
 	return DeleteAllNamespacesError(previousNamespaces)

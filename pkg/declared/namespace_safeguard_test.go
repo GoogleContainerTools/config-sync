@@ -24,6 +24,7 @@ import (
 	"github.com/GoogleContainerTools/config-sync/pkg/testing/testerrors"
 	"github.com/elliotchance/orderedmap/v2"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"sigs.k8s.io/cli-utils/pkg/common"
 )
 
 func TestDontDeleteAllNamespaces(t *testing.T) {
@@ -31,6 +32,10 @@ func TestDontDeleteAllNamespaces(t *testing.T) {
 		name     string
 		previous []string
 		current  []string
+		// previousDetached are the previous Namespaces that have the
+		// `client.lifecycle.config.k8s.io/deletion: detach` annotation, like
+		// implicit Namespaces. They must also be listed in previous.
+		previousDetached []string
 		// currentObjectNamespaces are the Namespaces of non-Namespace objects
 		// in the current set (one ConfigMap is added per Namespace).
 		currentObjectNamespaces []string
@@ -83,33 +88,110 @@ func TestDontDeleteAllNamespaces(t *testing.T) {
 			current:  []string{"foo", "bar"},
 		},
 		{
-			// Implicit Namespaces taken over by another reconciler are no longer
-			// declared, but this reconciler still manages objects in them.
-			name:                    "two to zero, objects still in both namespaces",
+			// Implicit Namespaces taken over by another RootSync are no longer
+			// declared, but this RootSync still manages objects in them.
+			name:                    "two detached to zero, objects still in both namespaces",
 			previous:                []string{"foo", "bar"},
+			previousDetached:        []string{"foo", "bar"},
 			current:                 []string{},
 			currentObjectNamespaces: []string{"foo", "bar"},
 		},
 		{
-			name:                    "two to zero, objects still in one namespace",
+			// Objects in one implicit Namespace were removed while the other
+			// was taken over. Detached Namespaces are never deleted.
+			name:                    "two detached to zero, objects still in one namespace",
 			previous:                []string{"foo", "bar"},
+			previousDetached:        []string{"foo", "bar"},
 			current:                 []string{},
 			currentObjectNamespaces: []string{"bar"},
 		},
 		{
-			name:                    "two to zero, objects only in other namespaces",
+			// A misread or empty source would prune every object in them.
+			name:             "two detached to zero, no objects",
+			previous:         []string{"foo", "bar"},
+			previousDetached: []string{"foo", "bar"},
+			current:          []string{},
+			want:             DeleteAllNamespacesError([]string{"foo", "bar"}),
+		},
+		{
+			name:                    "two detached to zero, objects only in other namespaces",
 			previous:                []string{"foo", "bar"},
+			previousDetached:        []string{"foo", "bar"},
 			current:                 []string{},
 			currentObjectNamespaces: []string{"baz"},
 			want:                    DeleteAllNamespacesError([]string{"foo", "bar"}),
+		},
+		{
+			// Explicit Namespaces, e.g. a broken overlay dropped every
+			// Namespace manifest but kept objects in all of them.
+			name:                    "two explicit to zero, objects still in both namespaces",
+			previous:                []string{"foo", "bar"},
+			current:                 []string{},
+			currentObjectNamespaces: []string{"foo", "bar"},
+			want:                    DeleteAllNamespacesError([]string{"foo", "bar"}),
+		},
+		{
+			// Explicit Namespaces, e.g. a broken overlay dropped every
+			// Namespace manifest but kept an object in one of them. The applier
+			// would delete the other Namespace.
+			name:                    "two explicit to zero, objects still in one namespace",
+			previous:                []string{"foo", "bar"},
+			current:                 []string{},
+			currentObjectNamespaces: []string{"bar"},
+			want:                    DeleteAllNamespacesError([]string{"foo", "bar"}),
+		},
+		{
+			name:                    "detached and explicit to zero, objects still in all namespaces",
+			previous:                []string{"foo", "bar", "baz"},
+			previousDetached:        []string{"foo", "bar"},
+			current:                 []string{},
+			currentObjectNamespaces: []string{"foo", "bar", "baz"},
+			want:                    DeleteAllNamespacesError([]string{"foo", "bar", "baz"}),
+		},
+		{
+			name:                    "detached and explicit to zero, objects only in detached namespaces",
+			previous:                []string{"foo", "bar", "baz"},
+			previousDetached:        []string{"foo", "bar"},
+			current:                 []string{},
+			currentObjectNamespaces: []string{"foo", "bar"},
+			want:                    DeleteAllNamespacesError([]string{"foo", "bar", "baz"}),
+		},
+		{
+			name:                    "detached and explicit to zero, objects only in explicit namespace",
+			previous:                []string{"foo", "bar", "baz"},
+			previousDetached:        []string{"foo", "bar"},
+			current:                 []string{},
+			currentObjectNamespaces: []string{"baz"},
+			want:                    DeleteAllNamespacesError([]string{"foo", "bar", "baz"}),
+		},
+		{
+			name:                    "three detached to zero, objects still in one namespace",
+			previous:                []string{"foo", "bar", "baz"},
+			previousDetached:        []string{"foo", "bar", "baz"},
+			current:                 []string{},
+			currentObjectNamespaces: []string{"baz"},
+		},
+		{
+			name:             "two detached to one, no objects",
+			previous:         []string{"foo", "bar"},
+			previousDetached: []string{"foo", "bar"},
+			current:          []string{"foo"},
 		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			previous := orderedmap.NewOrderedMap[core.ID, *unstructured.Unstructured]()
+			detached := make(map[string]bool)
+			for _, p := range tc.previousDetached {
+				detached[p] = true
+			}
 			for _, p := range tc.previous {
-				u := k8sobjects.UnstructuredObject(kinds.Namespace(), core.Name(p))
+				opts := []core.MetaMutator{core.Name(p)}
+				if detached[p] {
+					opts = append(opts, core.Annotation(common.LifecycleDeleteAnnotation, common.PreventDeletion))
+				}
+				u := k8sobjects.UnstructuredObject(kinds.Namespace(), opts...)
 				previous.Set(core.IDOf(u), u)
 			}
 			current := orderedmap.NewOrderedMap[core.ID, *unstructured.Unstructured]()

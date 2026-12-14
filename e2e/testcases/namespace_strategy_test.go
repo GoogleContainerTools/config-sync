@@ -282,12 +282,15 @@ func TestImplicitNamespaceHandoffBetweenRootSyncs(t *testing.T) {
 	// sync-a's update of Namespaces managed by sync-x.
 	nomostest.StopWebhook(nt)
 
-	// sync-x creates both Namespaces implicitly.
+	// sync-x creates both Namespaces implicitly. Remove the default safety
+	// Namespace so sync-x drops from 2 declared Namespaces to 0 on handoff.
+	// Otherwise the safety Namespace keeps it at 1 and KNV2006 never applies.
+	nt.Must(rootSyncXGitRepo.RemoveSafetyNamespace())
 	cmA := k8sobjects.ConfigMapObject(core.Name("cm-x"), core.Namespace("namespace-a"))
 	cmB := k8sobjects.ConfigMapObject(core.Name("cm-x"), core.Namespace("namespace-b"))
 	nt.Must(rootSyncXGitRepo.Add("acme/cm-a.yaml", cmA))
 	nt.Must(rootSyncXGitRepo.Add("acme/cm-b.yaml", cmB))
-	nt.Must(rootSyncXGitRepo.CommitAndPush("Add ConfigMaps in namespace-a and namespace-b"))
+	nt.Must(rootSyncXGitRepo.CommitAndPush("Remove safety Namespace, add ConfigMaps in namespace-a and namespace-b"))
 	nt.Must(nt.WatchForAllSyncs())
 
 	// sync-a declares both Namespaces and takes them over. The Namespaces keep
