@@ -48,6 +48,13 @@ type Resources struct {
 	commit string
 	// previousCommit is the preceding commit to the commit
 	previousCommit string
+
+	// NamespaceReader reads live Namespaces from the cluster. The Namespace
+	// safeguard uses it to check that Namespaces which are no longer declared
+	// are still detached on the cluster before it skips KNV2006. It's only
+	// called when the declared Namespaces drop from 2 or more to 0. If nil,
+	// the safeguard can't skip KNV2006.
+	NamespaceReader client.Reader
 }
 
 // UpdateDeclared performs an atomic update on the resource declaration set.
@@ -85,7 +92,7 @@ func (r *Resources) UpdateDeclared(ctx context.Context, objects []client.Object,
 		metrics.RecordDeclaredResources(ctx, r.previousCommit, 0)
 	}
 
-	if err := deletesAllNamespaces(r.declaredObjectsMap, newSet); err != nil {
+	if err := deletesAllNamespaces(ctx, r.declaredObjectsMap, newSet, r.NamespaceReader); err != nil {
 		return nil, err
 	}
 
