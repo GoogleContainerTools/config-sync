@@ -211,7 +211,11 @@ func Run(opts Options) {
 	}
 
 	// Configure the Remediator.
-	decls := &declared.Resources{}
+	decls := &declared.Resources{
+		// The Namespace safeguard reads live Namespaces with the uncached
+		// client, only when the declared Namespaces drop from 2 or more to 0.
+		NamespaceReader: cl,
+	}
 
 	// Get a separate config for the remediator to talk to the apiserver since
 	// we want a longer REST config timeout for the remediator to avoid restarting
