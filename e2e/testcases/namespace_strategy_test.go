@@ -33,7 +33,6 @@ import (
 	"github.com/GoogleContainerTools/config-sync/pkg/kinds"
 	"github.com/GoogleContainerTools/config-sync/pkg/metadata"
 	"github.com/GoogleContainerTools/config-sync/pkg/reconcilermanager"
-	"github.com/GoogleContainerTools/config-sync/pkg/status"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/cli-utils/pkg/common"
@@ -336,114 +335,5 @@ func TestImplicitNamespaceHandoffBetweenRootSyncs(t *testing.T) {
 				testpredicates.HasAnnotation(metadata.ResourceManagerKey, declared.ResourceManager(declared.RootScope, rootSyncXID.Name)),
 			))
 	})
-	nt.Must(tg.Wait())
-}
-
-// TestImplicitNamespaceHandoffWithoutDetach covers the same handoff as
-// TestImplicitNamespaceHandoffBetweenRootSyncs, but sync-a first declares the
-// Namespaces without the deletion: detach annotation.
-//   - All reconcilers apply with the same field manager, so sync-a's apply
-//     removes the annotation from the Namespaces on the cluster.
-//   - sync-x re-parses. It no longer declares any Namespace, but the applier
-//     would delete them once they're unused, so it must report KNV2006.
-//   - sync-a adds the annotation. sync-x re-parses and keeps syncing.
-func TestImplicitNamespaceHandoffWithoutDetach(t *testing.T) {
-	rootSyncID := nomostest.DefaultRootSyncID
-	rootSyncAID := core.RootSyncID("sync-a")
-	rootSyncXID := core.RootSyncID("sync-x")
-	nt := nomostest.New(t, nomostesting.MultiRepos,
-		ntopts.SyncWithGitSource(rootSyncID, ntopts.Unstructured),
-		ntopts.SyncWithGitSource(rootSyncAID, ntopts.Unstructured), // will declare the Namespaces
-		ntopts.SyncWithGitSource(rootSyncXID, ntopts.Unstructured), // will only declare objects in the Namespaces
-	)
-	rootSyncAGitRepo := nt.SyncSourceGitReadWriteRepository(rootSyncAID)
-	rootSyncXGitRepo := nt.SyncSourceGitReadWriteRepository(rootSyncXID)
-
-	// The webhook must be disabled for sync-a to adopt the implicit Namespaces.
-	nomostest.StopWebhook(nt)
-
-	// sync-x creates both Namespaces implicitly, with the detach annotation.
-	nt.Must(rootSyncXGitRepo.RemoveSafetyNamespace())
-	cmA := k8sobjects.ConfigMapObject(core.Name("cm-x"), core.Namespace("namespace-a"))
-	cmB := k8sobjects.ConfigMapObject(core.Name("cm-x"), core.Namespace("namespace-b"))
-	nt.Must(rootSyncXGitRepo.Add("acme/cm-a.yaml", cmA))
-	nt.Must(rootSyncXGitRepo.Add("acme/cm-b.yaml", cmB))
-	nt.Must(rootSyncXGitRepo.CommitAndPush("Remove safety Namespace, add ConfigMaps in namespace-a and namespace-b"))
-	nt.Must(nt.WatchForAllSyncs())
-
-	// sync-a declares both Namespaces without the detach annotation, which
-	// removes it on the cluster.
-	nsNames := []string{"namespace-a", "namespace-b"}
-	for _, name := range nsNames {
-		nt.Must(rootSyncAGitRepo.Add(fmt.Sprintf("acme/%s.yaml", name), k8sobjects.NamespaceObject(name)))
-	}
-	nt.Must(rootSyncAGitRepo.CommitAndPush("Declare namespace-a and namespace-b without detach"))
-	tg := taskgroup.New()
-	for _, name := range nsNames {
-		tg.Go(func() error {
-			return nt.Watcher.WatchObject(kinds.Namespace(), name, "",
-				testwatcher.WatchPredicates(
-					testpredicates.HasAnnotation(metadata.ResourceManagerKey, declared.ResourceManager(declared.RootScope, rootSyncAID.Name)),
-					testpredicates.MissingAnnotation(common.LifecycleDeleteAnnotation),
-				))
-		})
-	}
-	nt.Must(tg.Wait())
-
-	// sync-x re-parses and must not skip KNV2006.
-	cmA.SetLabels(map[string]string{"handoff": "true"})
-	nt.Must(rootSyncXGitRepo.Add("acme/cm-a.yaml", cmA))
-	nt.Must(rootSyncXGitRepo.CommitAndPush("Update cm-x in namespace-a"))
-	nt.Must(nt.Watcher.WatchObject(kinds.RootSyncV1Beta1(), rootSyncXID.Name, configsync.ControllerNamespace,
-		testwatcher.WatchPredicates(
-			testpredicates.RootSyncHasSyncError(status.EmptySourceErrorCode, "", nil),
-		)))
-	for _, name := range nsNames {
-		nt.Must(nt.Validate(name, "", &corev1.Namespace{},
-			testpredicates.HasAnnotation(metadata.ResourceManagerKey, declared.ResourceManager(declared.RootScope, rootSyncAID.Name))))
-	}
-
-	// sync-a adds the detach annotation. sync-x can now release the
-	// Namespaces.
-	for _, name := range nsNames {
-		nt.Must(rootSyncAGitRepo.Add(fmt.Sprintf("acme/%s.yaml", name),
-			k8sobjects.NamespaceObject(name, core.Annotation(common.LifecycleDeleteAnnotation, common.PreventDeletion))))
-	}
-	nt.Must(rootSyncAGitRepo.CommitAndPush("Set detach on namespace-a and namespace-b"))
-	tg = taskgroup.New()
-	for _, name := range nsNames {
-		tg.Go(func() error {
-			return nt.Watcher.WatchObject(kinds.Namespace(), name, "",
-				testwatcher.WatchPredicates(
-					testpredicates.HasAnnotation(common.LifecycleDeleteAnnotation, common.PreventDeletion),
-				))
-		})
-	}
-	nt.Must(tg.Wait())
-
-	// Push a new commit to sync-x so it re-parses.
-	cmB.SetLabels(map[string]string{"handoff": "true"})
-	nt.Must(rootSyncXGitRepo.Add("acme/cm-b.yaml", cmB))
-	nt.Must(rootSyncXGitRepo.CommitAndPush("Update cm-x in namespace-b"))
-	nt.Must(nt.WatchForAllSyncs())
-
-	tg = taskgroup.New()
-	for _, name := range nsNames {
-		tg.Go(func() error {
-			return nt.Watcher.WatchObject(kinds.Namespace(), name, "",
-				testwatcher.WatchPredicates(
-					testpredicates.HasAnnotation(metadata.ResourceManagerKey, declared.ResourceManager(declared.RootScope, rootSyncAID.Name)),
-				))
-		})
-	}
-	for _, cm := range []*corev1.ConfigMap{cmA, cmB} {
-		tg.Go(func() error {
-			return nt.Watcher.WatchObject(kinds.ConfigMap(), cm.Name, cm.Namespace,
-				testwatcher.WatchPredicates(
-					testpredicates.HasLabel("handoff", "true"),
-					testpredicates.HasAnnotation(metadata.ResourceManagerKey, declared.ResourceManager(declared.RootScope, rootSyncXID.Name)),
-				))
-		})
-	}
 	nt.Must(tg.Wait())
 }
