@@ -75,6 +75,14 @@ const (
 	// This annotation is set by Config Sync on a root-reconciler, namespace-reconciler, or otel-collector pod.
 	ConfigMapAnnotationKey = configsync.ConfigSyncPrefix + "configmap"
 
+	// AuthSecretHashAnnotationKey is the annotation key representing truncated
+	// SHA-256 hashes of the type and data of the auth and CA cert Secrets used by
+	// a root-reconciler or namespace-reconciler pod. The reconciler containers
+	// read these Secrets only at startup, so a content change to one of them
+	// changes this annotation and rolls the reconciler.
+	// This annotation is set by Config Sync on a root-reconciler or namespace-reconciler pod.
+	AuthSecretHashAnnotationKey = configsync.ConfigSyncPrefix + "auth-secret-hash"
+
 	// DeclaredFieldsKey is the annotation key that stores the declared configuration of
 	// a resource in Git. This uses the same format as the managed fields of server-side apply.
 	// This annotation is set by Config Sync on a managed resource.

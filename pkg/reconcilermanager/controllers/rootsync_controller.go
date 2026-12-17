@@ -223,7 +223,11 @@ func (r *RootSyncReconciler) upsertManagedObjects(ctx context.Context, reconcile
 	if err != nil {
 		return fmt.Errorf("populating container environment variables: %w", err)
 	}
-	mut := r.mutationsFor(ctx, rs, containerEnvs)
+	secretHash, err := r.secretHashes(ctx, rs.Namespace, rootSyncAuthSecretNames(rs)...)
+	if err != nil {
+		return fmt.Errorf("hashing auth secrets: %w", err)
+	}
+	mut := r.mutationsFor(ctx, rs, containerEnvs, secretHash)
 
 	// Upsert Root reconciler deployment.
 	deployObj, op, err := r.upsertDeployment(ctx, reconcilerRef, labelMap, mut)
@@ -749,6 +753,31 @@ func rootSyncHelmSecretName(rs *v1beta1.RootSync) string {
 	return rs.Spec.Helm.SecretRef.Name
 }
 
+// rootSyncAuthSecretNames returns the names of the auth and CA cert Secrets
+// the root reconciler reads for its source. Unused entries are empty.
+func rootSyncAuthSecretNames(rs *v1beta1.RootSync) []string {
+	var auth configsync.AuthType
+	var secretName, caCertSecretName string
+	switch rs.Spec.SourceType {
+	case configsync.GitSource:
+		auth = rs.Spec.Auth
+		secretName = rootSyncGitSecretName(rs)
+		caCertSecretName = rootSyncGitCACertSecretName(rs)
+	case configsync.OciSource:
+		auth = rs.Spec.Oci.Auth
+		secretName = rootSyncOCISecretName(rs)
+		caCertSecretName = rootSyncOCICACertSecretName(rs)
+	case configsync.HelmSource:
+		auth = rs.Spec.Helm.Auth
+		secretName = rootSyncHelmSecretName(rs)
+		caCertSecretName = rootSyncHelmCACertSecretName(rs)
+	}
+	if SkipForAuth(auth) {
+		secretName = ""
+	}
+	return []string{secretName, caCertSecretName}
+}
+
 func rootSyncOCISecretName(rs *v1beta1.RootSync) string {
 	if rs == nil {
 		return ""
@@ -1115,7 +1144,7 @@ func (r *RootSyncReconciler) updateSyncStatus(ctx context.Context, rs *v1beta1.R
 	return updated, nil
 }
 
-func (r *RootSyncReconciler) mutationsFor(ctx context.Context, rs *v1beta1.RootSync, containerEnvs map[string][]corev1.EnvVar) mutateFn {
+func (r *RootSyncReconciler) mutationsFor(ctx context.Context, rs *v1beta1.RootSync, containerEnvs map[string][]corev1.EnvVar, secretHash string) mutateFn {
 	return func(obj client.Object) error {
 		d, ok := obj.(*appsv1.Deployment)
 		if !ok {
@@ -1154,6 +1183,12 @@ func (r *RootSyncReconciler) mutationsFor(ctx context.Context, rs *v1beta1.RootS
 				return nil
 			}
 			core.SetAnnotation(&d.Spec.Template, metadata.FleetWorkloadIdentityCredentials, creds)
+		}
+
+		// Roll the reconciler when its auth or CA cert Secret changes, because
+		// the containers read them only at startup.
+		if secretHash != "" {
+			core.SetAnnotation(&d.Spec.Template, metadata.AuthSecretHashAnnotationKey, secretHash)
 		}
 
 		// Add sync-generation label
