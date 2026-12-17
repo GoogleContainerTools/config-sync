@@ -93,7 +93,14 @@ func (r *reconcilerBase) cleanup(ctx context.Context, obj client.Object) error {
 	return nil
 }
 
-func (r *RepoSyncReconciler) deleteSecrets(ctx context.Context, reconcilerRef types.NamespacedName, exceptions ...string) error {
+// deleteSecrets deletes the Secrets that were copied into
+// config-management-system for the RepoSync, except the named exceptions.
+//
+// Secrets are matched by reconciler name prefix. Secrets labeled for a different
+// RepoSync are never deleted, because the reconciler name of one RepoSync may be
+// a prefix of (or equal to) the reconciler name of another.
+// If ownedOnly is true, only Secrets labeled for this RepoSync are deleted.
+func (r *RepoSyncReconciler) deleteSecrets(ctx context.Context, reconcilerRef, rsRef types.NamespacedName, ownedOnly bool, exceptions ...string) error {
 	secretList := &corev1.SecretList{}
 	if err := r.client.List(ctx, secretList, client.InNamespace(reconcilerRef.Namespace)); err != nil {
 		return NewObjectOperationErrorForListWithNamespace(err, secretList, OperationList, reconcilerRef.Namespace)
@@ -104,10 +111,18 @@ func (r *RepoSyncReconciler) deleteSecrets(ctx context.Context, reconcilerRef ty
 			// This Secret adheres to the current spec, skip deletion
 			continue
 		}
-		if strings.HasPrefix(s.Name, reconcilerRef.Name) {
-			if err := r.cleanup(ctx, &s); err != nil {
-				return err
-			}
+		if !strings.HasPrefix(s.Name, reconcilerRef.Name) {
+			continue
+		}
+		if isLabeledForOtherRepoSync(&s, rsRef) {
+			// This Secret belongs to another RepoSync, skip deletion
+			continue
+		}
+		if ownedOnly && !isLabeledForRepoSync(&s, rsRef) {
+			continue
+		}
+		if err := r.cleanup(ctx, &s); err != nil {
+			return err
 		}
 	}
 	return nil

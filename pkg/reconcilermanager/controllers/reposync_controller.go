@@ -221,6 +221,13 @@ func (r *RepoSyncReconciler) upsertManagedObjects(ctx context.Context, reconcile
 	rsRef := client.ObjectKeyFromObject(rs)
 	r.Logger(ctx).V(3).Info("Reconciling managed objects")
 
+	// Different RepoSyncs can map to the same reconciler name. Don't modify
+	// reconciler objects that belong to another RepoSync.
+	if err := r.checkReconcilerOwnership(ctx, reconcilerRef, rsRef,
+		upsertedSecretNames(rs, reconcilerRef.Name)...); err != nil {
+		return err
+	}
+
 	labelMap := ManagedObjectLabelMap(r.syncGVK.Kind, rsRef)
 
 	// Create secret in config-management-system namespace using the
@@ -237,7 +244,7 @@ func (r *RepoSyncReconciler) upsertManagedObjects(ctx context.Context, reconcile
 		return fmt.Errorf("upserting CA cert secret: %w", err)
 	}
 
-	if err := r.deleteSecrets(ctx, reconcilerRef, authSecret.Name, caSecret.Name); err != nil {
+	if err := r.deleteSecrets(ctx, reconcilerRef, rsRef, false, authSecret.Name, caSecret.Name); err != nil {
 		return fmt.Errorf("garbage collecting secrets: %w", err)
 	}
 
@@ -405,9 +412,18 @@ func (r *RepoSyncReconciler) handleReconcileError(ctx context.Context, err error
 
 	// Most errors are either ObjectOperationError or ObjectReconcileError.
 	// The type of error indicates whether setup/teardown is stalled or still making progress (waiting for next event).
+	var collisionErr *ReconcilerNameCollisionError
 	var opErr *ObjectOperationError
 	var statusErr *ObjectReconcileError
-	if errors.As(err, &opErr) {
+	if errors.As(err, &collisionErr) {
+		// Another RepoSync owns the reconciler. Retry with backoff, in case the
+		// other RepoSync is deleted.
+		r.Logger(ctx).Error(err, fmt.Sprintf("%s failed", stage),
+			logFieldObjectRef, collisionErr.ObjectID.ObjectKey.String(),
+			logFieldObjectKind, collisionErr.ObjectID.Kind)
+		reposync.SetReconciling(rs, stage, fmt.Sprintf("%s stalled", stage))
+		reposync.SetStalled(rs, ReconcilerNameCollisionReason, err)
+	} else if errors.As(err, &opErr) {
 		// Metadata from ManagedObjectOperationError used for log context
 		r.Logger(ctx).Error(err, fmt.Sprintf("%s failed", stage),
 			logFieldObjectRef, opErr.ID.ObjectKey.String(),
@@ -449,36 +465,64 @@ func (r *RepoSyncReconciler) handleReconcileError(ctx context.Context, err error
 func (r *RepoSyncReconciler) deleteManagedObjects(ctx context.Context, reconcilerRef, rsRef types.NamespacedName) error {
 	r.Logger(ctx).Info("Deleting managed objects")
 
-	if err := r.deleteDeployment(ctx, reconcilerRef); err != nil {
-		return fmt.Errorf("deleting reconciler deployment: %w", err)
+	// Different RepoSyncs can map to the same reconciler name. If the
+	// reconciler belongs to another RepoSync, only delete the objects that are
+	// specific to this RepoSync, and leave the reconciler Deployment,
+	// ServiceAccount, Secrets and ClusterRoleBinding subject alone.
+	ownsReconciler := true
+	if err := r.checkReconcilerOwnership(ctx, reconcilerRef, rsRef); err != nil {
+		var collisionErr *ReconcilerNameCollisionError
+		if !errors.As(err, &collisionErr) {
+			return fmt.Errorf("checking reconciler ownership: %w", err)
+		}
+		r.Logger(ctx).Info("Skipping deletion of reconciler objects managed by another RepoSync",
+			"owner", collisionErr.OwnerRef.String(),
+			logFieldObjectRef, collisionErr.ObjectID.ObjectKey.String(),
+			logFieldObjectKind, collisionErr.ObjectID.Kind)
+		ownsReconciler = false
 	}
 
-	// Note: ConfigMaps have been replaced by Deployment env vars.
-	// Using env vars auto-updates the Deployment when they change.
-	// This deletion remains to clean up after users upgrade.
+	if ownsReconciler {
+		if err := r.deleteDeployment(ctx, reconcilerRef); err != nil {
+			return fmt.Errorf("deleting reconciler deployment: %w", err)
+		}
 
-	if err := r.deleteConfigMaps(ctx, reconcilerRef); err != nil {
-		return fmt.Errorf("deleting config maps: %w", err)
+		// Note: ConfigMaps have been replaced by Deployment env vars.
+		// Using env vars auto-updates the Deployment when they change.
+		// This deletion remains to clean up after users upgrade.
+
+		if err := r.deleteConfigMaps(ctx, reconcilerRef); err != nil {
+			return fmt.Errorf("deleting config maps: %w", err)
+		}
 	}
 
-	if err := r.deleteSecrets(ctx, reconcilerRef); err != nil {
+	// If the reconciler belongs to another RepoSync, only delete the Secrets
+	// that are explicitly labeled for this RepoSync.
+	if err := r.deleteSecrets(ctx, reconcilerRef, rsRef, !ownsReconciler); err != nil {
 		return fmt.Errorf("deleting secrets: %w", err)
 	}
 
+	// The RoleBinding is in the RepoSync namespace, so it's safe to remove the
+	// reconciler subject from it, even if the reconciler is owned by another
+	// RepoSync in a different namespace.
 	if err := r.deleteSharedRoleBinding(ctx, reconcilerRef, rsRef); err != nil {
 		return fmt.Errorf("deleting role binding: %w", err)
 	}
 
-	if err := r.deleteSharedClusterRoleBinding(ctx, RepoSyncClusterScopeClusterRoleBindingName, reconcilerRef); err != nil {
-		return fmt.Errorf("deleting cluster role binding: %w", err)
+	if ownsReconciler {
+		if err := r.deleteSharedClusterRoleBinding(ctx, RepoSyncClusterScopeClusterRoleBindingName, reconcilerRef); err != nil {
+			return fmt.Errorf("deleting cluster role binding: %w", err)
+		}
 	}
 
 	if err := r.deleteHelmConfigMapCopies(ctx, rsRef, nil); err != nil {
 		return fmt.Errorf("deleting helm config maps: %w", err)
 	}
 
-	if err := r.deleteServiceAccount(ctx, reconcilerRef); err != nil {
-		return fmt.Errorf("deleting service account: %w", err)
+	if ownsReconciler {
+		if err := r.deleteServiceAccount(ctx, reconcilerRef); err != nil {
+			return fmt.Errorf("deleting service account: %w", err)
+		}
 	}
 
 	if err := r.deleteResourceGroup(ctx, rsRef); err != nil {
@@ -891,8 +935,15 @@ func (r *RepoSyncReconciler) mapObjectToRepoSync(ctx context.Context, obj client
 				attachedRSNames = append(attachedRSNames, syncMeta.GetName())
 			}
 		default: // Deployment and ServiceAccount
+			// Requeue every RepoSync that maps to this reconciler, not just
+			// the first one. RepoSyncs with colliding reconciler names need to
+			// be requeued when the reconciler owned by another RepoSync is
+			// deleted, to recover from the ReconcilerNameCollision error.
 			if objRef.Name == reconcilerName {
-				return r.requeueRSync(ctx, obj, client.ObjectKeyFromObject(&syncMeta))
+				requests = append(requests, reconcile.Request{
+					NamespacedName: client.ObjectKeyFromObject(&syncMeta),
+				})
+				attachedRSNames = append(attachedRSNames, client.ObjectKeyFromObject(&syncMeta).String())
 			}
 		}
 	}
