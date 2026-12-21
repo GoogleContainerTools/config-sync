@@ -23,6 +23,14 @@ updates:
   ignore:
   - dependency-name: k8s.io/*
     update-types: ["version-update:semver-major", "version-update:semver-minor"]
+  # controller-runtime and setup-envtest pin k8s.io/apimachinery; bump them
+  # together with the k8s.io family (see #2292), not on their own (#2341).
+  - dependency-name: sigs.k8s.io/controller-runtime*
+    update-types: ["version-update:semver-major", "version-update:semver-minor"]
+  # kustomize api/kyaml v0.21.3+ require Go 1.27; skip them until the
+  # toolchain in Makefile (GOLANG_IMAGE_VERSION) moves to 1.27 (#2312).
+  - dependency-name: sigs.k8s.io/kustomize/*
+    versions: [">=0.21.3"]
   groups:
     k8s.io:
       applies-to: version-updates
