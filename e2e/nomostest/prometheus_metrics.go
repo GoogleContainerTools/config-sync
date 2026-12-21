@@ -586,12 +586,15 @@ func metricQueryNow(ctx context.Context, nt *NT, v1api prometheusv1.API, query s
 	defer cancel()
 
 	nt.Logger.Debugf("prometheus query: %s", query)
-	response, warnings, err := v1api.Query(ctx, query, time.Now())
+	response, warnings, infos, err := v1api.Query(ctx, query, time.Now())
 	if err != nil {
 		return nil, err
 	}
 	if len(warnings) > 0 {
 		nt.T.Logf("prometheus warnings: %v", warnings)
+	}
+	if len(infos) > 0 {
+		nt.T.Logf("prometheus infos: %v", infos)
 	}
 
 	return response, nil
