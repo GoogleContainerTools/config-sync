@@ -20,6 +20,10 @@ updates:
     prefix: "chore"
   schedule:
     interval: "daily"
+  # Supply-chain delay for version updates (zizmor dependabot-cooldown wants
+  # at least 7 days); security updates are not subject to the cooldown.
+  cooldown:
+    default-days: 7
   ignore:
   - dependency-name: k8s.io/*
     update-types: ["version-update:semver-major", "version-update:semver-minor"]
