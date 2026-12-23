@@ -3,7 +3,7 @@ module github.com/GoogleContainerTools/config-sync
 go 1.26.0
 
 require (
-	cloud.google.com/go/auth v0.24.7
+	cloud.google.com/go/auth v0.24.8
 	cloud.google.com/go/compute/metadata v0.10.0
 	cloud.google.com/go/logging v1.21.1
 	cloud.google.com/go/monitoring v1.32.1
