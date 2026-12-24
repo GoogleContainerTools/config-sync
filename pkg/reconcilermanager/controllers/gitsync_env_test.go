@@ -16,6 +16,8 @@ package controllers
 
 import (
 	"context"
+	"net"
+	"net/url"
 	"testing"
 	"time"
 
@@ -216,6 +218,41 @@ func TestGitSyncEnvsWithGithubAppCACert(t *testing.T) {
 			} else {
 				assert.NotContains(t, envs, sslCertFileEnvVar)
 			}
+		})
+	}
+}
+
+func TestGitSyncEnvsAskpassURLIsLoopback(t *testing.T) {
+	for _, secretType := range []configsync.AuthType{
+		configsync.AuthGCENode,
+		configsync.AuthGCPServiceAccount,
+	} {
+		t.Run(string(secretType), func(t *testing.T) {
+			envs, err := gitSyncEnvs(context.Background(), options{
+				repo:       "https://source.developers.google.com/p/example/r/repo",
+				secretType: secretType,
+				period:     15 * time.Second,
+			})
+			assert.NoError(t, err)
+
+			var askpassURL string
+			var found bool
+			for _, env := range envs {
+				if env.Name == gitSyncAskpassURL {
+					askpassURL = env.Value
+					found = true
+				}
+			}
+			if !assert.True(t, found, "%s env var not set", gitSyncAskpassURL) {
+				return
+			}
+			assert.Equal(t, "http://127.0.0.1:9102/git_askpass", askpassURL)
+
+			u, err := url.Parse(askpassURL)
+			assert.NoError(t, err)
+			ip := net.ParseIP(u.Hostname())
+			assert.NotNil(t, ip, "askpass URL host %q must be an IP address, not a hostname", u.Hostname())
+			assert.True(t, ip.To4() != nil && ip.IsLoopback(), "askpass URL host %q must be the IPv4 loopback address", u.Hostname())
 		})
 	}
 }
