@@ -16,6 +16,7 @@ package e2e
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/GoogleContainerTools/config-sync/e2e"
@@ -38,9 +39,11 @@ import (
 	"github.com/GoogleContainerTools/config-sync/pkg/kinds"
 	"github.com/GoogleContainerTools/config-sync/pkg/metadata"
 	"github.com/GoogleContainerTools/config-sync/pkg/reconcilermanager"
+	"github.com/GoogleContainerTools/config-sync/pkg/reconcilermanager/controllers"
 	"github.com/GoogleContainerTools/config-sync/pkg/status"
 	"github.com/GoogleContainerTools/config-sync/pkg/util/log"
 	"github.com/google/go-cmp/cmp"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -829,6 +832,58 @@ For more information, see https://g.co/cloud/acm-errors#knv1061`, reconcilermana
 	nt.Must(nt.Watcher.WatchForRepoSyncStalledError(rsInvalidSecretRef.Namespace, rsInvalidSecretRef.Name, "Validation",
 		fmt.Sprintf(`The managed secret name "%s-%s" is invalid: must be no more than %d characters. To fix it, update '.spec.git.secretRef.name'`,
 			core.NsReconcilerName(rsInvalidSecretRef.Namespace, rsInvalidSecretRef.Name), veryLongName, validation.DNS1123SubdomainMaxLength)))
+}
+
+// TestRepoSyncReconcilerNameCollision verifies that a RepoSync whose reconciler
+// name collides with the reconciler of another RepoSync is stalled, and that it
+// neither takes over nor deletes the reconciler of the other RepoSync.
+func TestRepoSyncReconcilerNameCollision(t *testing.T) {
+	repoSyncID := core.RepoSyncID("rs", testNs)
+	nt := nomostest.New(t, nomostesting.MultiRepos,
+		ntopts.SyncWithGitSource(repoSyncID))
+	repoSyncKey := repoSyncID.ObjectKey
+	reconcilerName := core.NsReconcilerName(repoSyncKey.Namespace, repoSyncKey.Name)
+
+	// RepoSync "test-ns/rs" and RepoSync "test-ns-rs-2/repo-sync" both map to
+	// the reconciler "ns-reconciler-test-ns-rs-2".
+	collidingNs := strings.TrimPrefix(reconcilerName, core.NsReconcilerPrefix+"-")
+	if got := core.NsReconcilerName(collidingNs, configsync.RepoSyncName); got != reconcilerName {
+		nt.T.Fatalf("expected reconciler name %q, got %q", reconcilerName, got)
+	}
+	collidingNamespace := k8sobjects.NamespaceObject(collidingNs)
+	nt.Must(nt.KubeClient.Create(collidingNamespace))
+	t.Cleanup(func() {
+		nt.Must(nomostest.DeleteObjectsAndWait(nt, collidingNamespace))
+	})
+
+	nt.T.Logf("Create RepoSync %s/%s with a colliding reconciler name", collidingNs, configsync.RepoSyncName)
+	collidingRS := k8sobjects.RepoSyncObjectV1Beta1(collidingNs, configsync.RepoSyncName)
+	collidingRS.Spec.Git = &v1beta1.Git{
+		Repo: "https://github.com/test/test",
+		Auth: configsync.AuthNone,
+	}
+	nomostest.SetRSyncTestDefaults(nt, collidingRS)
+	nt.Must(nt.KubeClient.Create(collidingRS))
+	nt.Must(nt.Watcher.WatchForRepoSyncStalledError(collidingRS.Namespace, collidingRS.Name,
+		controllers.ReconcilerNameCollisionReason,
+		fmt.Sprintf("already managed by RepoSync %s", repoSyncKey)))
+
+	nt.T.Log("Validate the original RepoSync keeps its reconciler and keeps syncing")
+	validateReconcilerOwnedBy := func() {
+		nt.Must(nt.Validate(reconcilerName, configsync.ControllerNamespace, &appsv1.Deployment{},
+			testpredicates.HasLabel(metadata.SyncNamespaceLabel, repoSyncKey.Namespace),
+			testpredicates.HasLabel(metadata.SyncNameLabel, repoSyncKey.Name)))
+		nt.Must(nt.Validate(reconcilerName, configsync.ControllerNamespace, &corev1.ServiceAccount{},
+			testpredicates.HasLabel(metadata.SyncNamespaceLabel, repoSyncKey.Namespace),
+			testpredicates.HasLabel(metadata.SyncNameLabel, repoSyncKey.Name)))
+	}
+	validateReconcilerOwnedBy()
+	nt.Must(nt.WatchForAllSyncs())
+
+	nt.T.Log("Delete the colliding RepoSync and validate the original reconciler is not deleted")
+	nt.Must(nomostest.DeleteObjectsAndWait(nt, collidingRS))
+	validateReconcilerOwnedBy()
+	nt.Must(nt.WatchForAllSyncs())
 }
 
 func rootPodRole() *rbacv1.Role {

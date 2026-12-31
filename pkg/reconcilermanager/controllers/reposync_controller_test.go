@@ -5463,3 +5463,277 @@ func TestRepoSyncReconcile_DisableMonitoring(t *testing.T) {
 		require.True(t, hasOtel, "otel-agent should be present")
 	})
 }
+
+// collisionTestObjects returns the reconciler Deployment, ServiceAccount and
+// copied SSH key Secret for the reconciler, read from the fake client.
+func collisionTestObjects(t *testing.T, fakeClient *syncerFake.Client, reconcilerName string) []client.Object {
+	t.Helper()
+	ctx := context.Background()
+	key := types.NamespacedName{Namespace: configsync.ControllerNamespace, Name: reconcilerName}
+	dep := &appsv1.Deployment{}
+	require.NoError(t, fakeClient.Get(ctx, key, dep))
+	sa := &corev1.ServiceAccount{}
+	require.NoError(t, fakeClient.Get(ctx, key, sa))
+	secret := &corev1.Secret{}
+	secretKey := types.NamespacedName{Namespace: configsync.ControllerNamespace, Name: ReconcilerResourceName(reconcilerName, reposyncSSHKey)}
+	require.NoError(t, fakeClient.Get(ctx, secretKey, secret))
+	return []client.Object{dep, sa, secret}
+}
+
+func requireNotStalled(t *testing.T, rs *v1beta1.RepoSync) {
+	t.Helper()
+	if stalled := reposync.GetCondition(rs.Status.Conditions, v1beta1.RepoSyncStalled); stalled != nil {
+		require.NotEqual(t, metav1.ConditionTrue, stalled.Status, "RepoSync should not be Stalled: %s", stalled.Message)
+	}
+}
+
+func requireReconcilerNameCollisionStalled(t *testing.T, fakeClient *syncerFake.Client, rsRef, ownerRef types.NamespacedName) {
+	t.Helper()
+	rs := &v1beta1.RepoSync{}
+	require.NoError(t, fakeClient.Get(context.Background(), rsRef, rs))
+	stalled := reposync.GetCondition(rs.Status.Conditions, v1beta1.RepoSyncStalled)
+	require.NotNil(t, stalled, "RepoSync %s should be Stalled", rsRef)
+	require.Equal(t, metav1.ConditionTrue, stalled.Status)
+	require.Equal(t, ReconcilerNameCollisionReason, stalled.Reason)
+	require.Contains(t, stalled.Message, fmt.Sprintf("already managed by RepoSync %s", ownerRef))
+}
+
+func TestRepoSyncReconcilerNameCollision(t *testing.T) {
+	// Mock out parseDeployment for testing.
+	parseDeployment = parsedDeployment
+
+	// RepoSync a/b and RepoSync a-b-1/repo-sync share a reconciler name.
+	newRepoSyncB := func() *v1beta1.RepoSync {
+		return repoSyncWithGit("a", "b", reposyncRef(gitRevision), reposyncBranch(branch),
+			reposyncSecretType(configsync.AuthSSH), reposyncSecretRef(reposyncSSHKey))
+	}
+	newRepoSyncDefault := func() *v1beta1.RepoSync {
+		return repoSyncWithGit("a-b-1", configsync.RepoSyncName, reposyncRef(gitRevision), reposyncBranch(branch),
+			reposyncSecretType(configsync.AuthSSH), reposyncSecretRef(reposyncSSHKey))
+	}
+	reconcilerName := core.NsReconcilerName("a", "b")
+	require.Equal(t, reconcilerName, core.NsReconcilerName("a-b-1", configsync.RepoSyncName))
+
+	testCases := []struct {
+		name   string
+		first  *v1beta1.RepoSync
+		second *v1beta1.RepoSync
+	}{
+		{
+			name:   "a/b first, then a-b-1/repo-sync",
+			first:  newRepoSyncB(),
+			second: newRepoSyncDefault(),
+		},
+		{
+			name:   "a-b-1/repo-sync first, then a/b",
+			first:  newRepoSyncDefault(),
+			second: newRepoSyncB(),
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			firstRef := client.ObjectKeyFromObject(tc.first)
+			secondRef := client.ObjectKeyFromObject(tc.second)
+			fakeClient, _, testReconciler := setupNSReconciler(t, tc.first, tc.second,
+				secretObj(t, reposyncSSHKey, configsync.AuthSSH, configsync.GitSource, core.Namespace(firstRef.Namespace)),
+				secretObj(t, reposyncSSHKey, configsync.AuthSSH, configsync.GitSource, core.Namespace(secondRef.Namespace)))
+
+			// The first RepoSync creates the reconciler.
+			_, err := testReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: firstRef})
+			require.NoError(t, err)
+			firstObjs := collisionTestObjects(t, fakeClient, reconcilerName)
+			for _, obj := range firstObjs {
+				require.True(t, isLabeledForRepoSync(obj, firstRef),
+					"%s should be labeled for %s: %v", kinds.ObjectSummary(obj), firstRef, obj.GetLabels())
+			}
+			crbKey := client.ObjectKey{Name: RepoSyncClusterScopeClusterRoleBindingName}
+			crb := &rbacv1.ClusterRoleBinding{}
+			require.NoError(t, fakeClient.Get(ctx, crbKey, crb))
+			reconcilerSubject := newSubject(reconcilerName, configsync.ControllerNamespace, kinds.ServiceAccount().Kind)
+			require.Contains(t, crb.Subjects, reconcilerSubject)
+
+			// The second RepoSync stalls without touching the reconciler.
+			_, err = testReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: secondRef})
+			var collisionErr *ReconcilerNameCollisionError
+			require.ErrorAs(t, err, &collisionErr)
+			require.Equal(t, secondRef, collisionErr.SyncRef)
+			require.Equal(t, firstRef, collisionErr.OwnerRef)
+			requireReconcilerNameCollisionStalled(t, fakeClient, secondRef, firstRef)
+			require.Equal(t, firstObjs, collisionTestObjects(t, fakeClient, reconcilerName),
+				"reconciler objects of %s should not change", firstRef)
+			// The reconciler subject should not be added to the second RepoSync's RoleBinding.
+			secondRB := k8sobjects.RoleBindingObject(core.Name(RepoSyncBaseRoleBindingName), core.Namespace(secondRef.Namespace))
+			require.NoError(t, validateResourceDeleted(core.IDOf(secondRB), fakeClient))
+
+			// Reconciling the second RepoSync again is still stalled.
+			_, err = testReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: secondRef})
+			require.ErrorAs(t, err, &collisionErr)
+			require.Equal(t, firstObjs, collisionTestObjects(t, fakeClient, reconcilerName))
+
+			// The first RepoSync keeps reconciling normally.
+			_, err = testReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: firstRef})
+			require.NoError(t, err)
+			firstObjs = collisionTestObjects(t, fakeClient, reconcilerName)
+
+			// Deleting the stalled RepoSync doesn't delete the reconciler.
+			second := &v1beta1.RepoSync{}
+			require.NoError(t, fakeClient.Get(ctx, secondRef, second))
+			require.True(t, controllerutil.ContainsFinalizer(second, metadata.ReconcilerManagerFinalizer))
+			require.NoError(t, fakeClient.Delete(ctx, second))
+			_, err = testReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: secondRef})
+			require.NoError(t, err)
+			require.NoError(t, validateResourceDeleted(core.IDOf(second), fakeClient))
+			require.Equal(t, firstObjs, collisionTestObjects(t, fakeClient, reconcilerName),
+				"reconciler objects of %s should not be deleted", firstRef)
+			require.NoError(t, fakeClient.Get(ctx, crbKey, crb))
+			require.Contains(t, crb.Subjects, reconcilerSubject)
+
+			// A late request for the deleted RepoSync doesn't delete the reconciler.
+			_, err = testReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: secondRef})
+			require.NoError(t, err)
+			require.Equal(t, firstObjs, collisionTestObjects(t, fakeClient, reconcilerName))
+
+			// The first RepoSync is still fine, and can be deleted normally.
+			_, err = testReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: firstRef})
+			require.NoError(t, err)
+			first := &v1beta1.RepoSync{}
+			require.NoError(t, fakeClient.Get(ctx, firstRef, first))
+			requireNotStalled(t, first)
+			require.NoError(t, fakeClient.Delete(ctx, first))
+			_, err = testReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: firstRef})
+			require.NoError(t, err)
+			validateRepoGeneratedResourcesDeleted(t, fakeClient, reconcilerName, reposyncSSHKey)
+		})
+	}
+}
+
+func TestRepoSyncReconcilerNameCollisionRecovery(t *testing.T) {
+	// Mock out parseDeployment for testing.
+	parseDeployment = parsedDeployment
+
+	ctx := context.Background()
+	rsB := repoSyncWithGit("a", "b", reposyncRef(gitRevision), reposyncBranch(branch),
+		reposyncSecretType(configsync.AuthSSH), reposyncSecretRef(reposyncSSHKey))
+	rsDefault := repoSyncWithGit("a-b-1", configsync.RepoSyncName, reposyncRef(gitRevision), reposyncBranch(branch),
+		reposyncSecretType(configsync.AuthSSH), reposyncSecretRef(reposyncSSHKey))
+	rsBRef := client.ObjectKeyFromObject(rsB)
+	rsDefaultRef := client.ObjectKeyFromObject(rsDefault)
+	reconcilerName := core.NsReconcilerName("a", "b")
+	fakeClient, _, testReconciler := setupNSReconciler(t, rsB, rsDefault,
+		secretObj(t, reposyncSSHKey, configsync.AuthSSH, configsync.GitSource, core.Namespace(rsBRef.Namespace)),
+		secretObj(t, reposyncSSHKey, configsync.AuthSSH, configsync.GitSource, core.Namespace(rsDefaultRef.Namespace)))
+
+	_, err := testReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: rsBRef})
+	require.NoError(t, err)
+	_, err = testReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: rsDefaultRef})
+	var collisionErr *ReconcilerNameCollisionError
+	require.ErrorAs(t, err, &collisionErr)
+
+	// Changes to the reconciler requeue both RepoSyncs.
+	dep := &appsv1.Deployment{}
+	require.NoError(t, fakeClient.Get(ctx, types.NamespacedName{Namespace: configsync.ControllerNamespace, Name: reconcilerName}, dep))
+	requests := testReconciler.mapObjectToRepoSync(ctx, dep)
+	require.ElementsMatch(t, []reconcile.Request{{NamespacedName: rsBRef}, {NamespacedName: rsDefaultRef}}, requests)
+
+	// Once the owner is deleted, the other RepoSync takes over the reconciler.
+	owner := &v1beta1.RepoSync{}
+	require.NoError(t, fakeClient.Get(ctx, rsBRef, owner))
+	require.NoError(t, fakeClient.Delete(ctx, owner))
+	_, err = testReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: rsBRef})
+	require.NoError(t, err)
+	require.NoError(t, validateResourceDeleted(core.IDOf(owner), fakeClient))
+
+	_, err = testReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: rsDefaultRef})
+	require.NoError(t, err)
+	rs := &v1beta1.RepoSync{}
+	require.NoError(t, fakeClient.Get(ctx, rsDefaultRef, rs))
+	requireNotStalled(t, rs)
+	for _, obj := range collisionTestObjects(t, fakeClient, reconcilerName) {
+		require.True(t, isLabeledForRepoSync(obj, rsDefaultRef),
+			"%s should be labeled for %s: %v", kinds.ObjectSummary(obj), rsDefaultRef, obj.GetLabels())
+	}
+}
+
+func TestRepoSyncReconcilerAdoptsUnownedObjects(t *testing.T) {
+	// Mock out parseDeployment for testing.
+	parseDeployment = parsedDeployment
+
+	rs := repoSyncWithGit("a", "b", reposyncRef(gitRevision), reposyncBranch(branch),
+		reposyncSecretType(configsync.AuthSSH), reposyncSecretRef(reposyncSSHKey))
+	rsRef := client.ObjectKeyFromObject(rs)
+	reconcilerName := core.NsReconcilerName(rsRef.Namespace, rsRef.Name)
+
+	testCases := []struct {
+		name   string
+		labels map[string]string
+	}{
+		{
+			name:   "unlabeled objects are adopted",
+			labels: nil,
+		},
+		{
+			name: "objects labeled for a deleted RepoSync with the same reconciler name are adopted",
+			labels: ManagedObjectLabelMap(configsync.RepoSyncKind,
+				types.NamespacedName{Namespace: "a-b-1", Name: configsync.RepoSyncName}),
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			existingSA := k8sobjects.ServiceAccountObject(reconcilerName,
+				core.Namespace(configsync.ControllerNamespace), core.Labels(tc.labels))
+			existingSecret := secretObj(t, ReconcilerResourceName(reconcilerName, reposyncSSHKey),
+				configsync.AuthSSH, configsync.GitSource,
+				core.Namespace(configsync.ControllerNamespace), core.Labels(tc.labels))
+			fakeClient, _, testReconciler := setupNSReconciler(t, rs.DeepCopy(),
+				secretObj(t, reposyncSSHKey, configsync.AuthSSH, configsync.GitSource, core.Namespace(rsRef.Namespace)),
+				existingSA, existingSecret)
+
+			_, err := testReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: rsRef})
+			require.NoError(t, err)
+			got := &v1beta1.RepoSync{}
+			require.NoError(t, fakeClient.Get(ctx, rsRef, got))
+			requireNotStalled(t, got)
+			for _, obj := range collisionTestObjects(t, fakeClient, reconcilerName) {
+				require.True(t, isLabeledForRepoSync(obj, rsRef),
+					"%s should be labeled for %s: %v", kinds.ObjectSummary(obj), rsRef, obj.GetLabels())
+			}
+		})
+	}
+}
+
+func TestRepoSyncGarbageCollectSecretsSkipsOtherRepoSyncs(t *testing.T) {
+	// Mock out parseDeployment for testing.
+	parseDeployment = parsedDeployment
+
+	ctx := context.Background()
+	// The reconciler name of a/repo-sync is a prefix of the reconciler name of a/foo.
+	rsDefault := repoSyncWithGit("a", configsync.RepoSyncName, reposyncRef(gitRevision), reposyncBranch(branch),
+		reposyncSecretType(configsync.AuthSSH), reposyncSecretRef(reposyncSSHKey))
+	rsFoo := repoSyncWithGit("a", "foo", reposyncRef(gitRevision), reposyncBranch(branch),
+		reposyncSecretType(configsync.AuthSSH), reposyncSecretRef(reposyncSSHKey))
+	rsDefaultRef := client.ObjectKeyFromObject(rsDefault)
+	rsFooRef := client.ObjectKeyFromObject(rsFoo)
+	require.True(t, strings.HasPrefix(core.NsReconcilerName("a", "foo"), core.NsReconcilerName("a", configsync.RepoSyncName)))
+	fakeClient, _, testReconciler := setupNSReconciler(t, rsDefault, rsFoo,
+		secretObj(t, reposyncSSHKey, configsync.AuthSSH, configsync.GitSource, core.Namespace("a")))
+
+	_, err := testReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: rsFooRef})
+	require.NoError(t, err)
+	fooSecret := k8sobjects.SecretObject(ReconcilerResourceName(core.NsReconcilerName("a", "foo"), reposyncSSHKey),
+		core.Namespace(configsync.ControllerNamespace))
+	require.NoError(t, validateResourceExists(core.IDOf(fooSecret), fakeClient))
+
+	// Setup and teardown of a/repo-sync don't delete the Secret of a/foo.
+	_, err = testReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: rsDefaultRef})
+	require.NoError(t, err)
+	require.NoError(t, validateResourceExists(core.IDOf(fooSecret), fakeClient))
+
+	require.NoError(t, fakeClient.Get(ctx, rsDefaultRef, rsDefault))
+	require.NoError(t, fakeClient.Delete(ctx, rsDefault))
+	_, err = testReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: rsDefaultRef})
+	require.NoError(t, err)
+	require.NoError(t, validateResourceDeleted(core.IDOf(rsDefault), fakeClient))
+	require.NoError(t, validateResourceExists(core.IDOf(fooSecret), fakeClient))
+}
