@@ -16,8 +16,9 @@ package main
 import (
 	"context"
 	"flag"
-	"fmt"
+	"net"
 	"net/http"
+	"strconv"
 
 	"cloud.google.com/go/compute/metadata"
 	"github.com/GoogleContainerTools/config-sync/pkg/askpass"
@@ -26,6 +27,18 @@ import (
 	utillog "github.com/GoogleContainerTools/config-sync/pkg/util/log"
 	"k8s.io/klog/v2/textlogger"
 )
+
+// listenHost is the address the askpass server binds to. The server hands out
+// OAuth2 access tokens without authenticating the caller, so it must only be
+// reachable by the other containers in the same Pod (i.e. git-sync), which
+// share the Pod's network namespace. Binding to all interfaces would expose
+// the token to anything that can reach the Pod IP.
+const listenHost = "127.0.0.1"
+
+// listenAddress returns the loopback address and port to listen on.
+func listenAddress(port int) string {
+	return net.JoinHostPort(listenHost, strconv.Itoa(port))
+}
 
 // all the flags and their usage.
 var flHelp = flag.Bool("help",
@@ -102,7 +115,9 @@ func main() {
 	}
 	http.HandleFunc("/git_askpass", aps.GitAskPassHandler)
 
-	if err := http.ListenAndServe(fmt.Sprintf(":%d", *flPort), nil); err != nil {
+	addr := listenAddress(*flPort)
+	log.Info("askpass server listening", "address", addr)
+	if err := http.ListenAndServe(addr, nil); err != nil {
 		utillog.HandleError(log, false, "error in http.ListenAndServe: %v", err)
 	}
 }

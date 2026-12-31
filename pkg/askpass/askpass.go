@@ -24,6 +24,10 @@ import (
 	"k8s.io/klog/v2"
 )
 
+// fetchTokenErrorMessage is the generic error returned to the caller when the
+// token cannot be fetched. The underlying error is only logged.
+const fetchTokenErrorMessage = "failed to fetch credentials"
+
 // Server contains server wide state and settings for the askpass sidecar
 type Server struct {
 	Email              string
@@ -40,15 +44,19 @@ func (aps *Server) GitAskPassHandler(w http.ResponseWriter, r *http.Request) {
 
 	token, err := auth.FetchToken(r.Context(), aps.CredentialProvider)
 	if err != nil {
-		klog.Error(err)
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		// Log the details server-side only. The error from the token exchange
+		// may contain details about the credential configuration, which must
+		// not be returned to the caller.
+		klog.Errorf("failed to fetch askpass token: %v", err)
+		http.Error(w, fetchTokenErrorMessage, http.StatusInternalServerError)
 		return
 	}
 
 	// write the username and password (aka token) to the response
 	w.WriteHeader(http.StatusOK)
 	if _, err := fmt.Fprintf(w, "username=%s\npassword=%s", aps.Email, token.Value); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		klog.Error(err)
+		// The status and part of the body may already have been sent, so
+		// just log the error.
+		klog.Errorf("failed to write askpass response: %v", err)
 	}
 }

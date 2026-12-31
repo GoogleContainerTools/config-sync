@@ -85,7 +85,11 @@ const (
 	KnownHostsKey = "known_hosts"
 )
 
-var gceNodeAskpassURL = fmt.Sprintf("http://localhost:%v/git_askpass", gceNodeAskpassPort)
+// gceNodeAskpassURL is the URL git-sync uses to fetch credentials from the
+// gcenode-askpass-sidecar container in the same Pod. The sidecar only listens
+// on the IPv4 loopback address, so use 127.0.0.1 explicitly rather than
+// "localhost", which may resolve to the IPv6 loopback address (::1).
+var gceNodeAskpassURL = fmt.Sprintf("http://127.0.0.1:%v/git_askpass", gceNodeAskpassPort)
 
 // githubAppFromSecret maps the non-sensitive values from the githubapp Secret
 // to an internal representation.

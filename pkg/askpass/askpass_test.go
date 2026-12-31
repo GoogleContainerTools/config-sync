@@ -15,9 +15,11 @@
 package askpass
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -66,5 +68,54 @@ func TestCachedToken(t *testing.T) {
 	if rr.Body.String() != expected {
 		t.Errorf("handler returned unexpected body: got %v want %v",
 			rr.Body.String(), expected)
+	}
+}
+
+// TestFetchTokenErrorIsNotLeaked verifies that the handler returns a generic
+// error to the caller and doesn't echo the details of the token exchange error.
+func TestFetchTokenErrorIsNotLeaked(t *testing.T) {
+	const sensitiveDetail = "oauth2: cannot fetch token: secret-detail-from-token-exchange"
+
+	testCases := map[string]*auth.FakeCredentialProvider{
+		"credentials error": {
+			CredentialsError: errors.New(sensitiveDetail),
+		},
+		"token error": {
+			CredentialsOut: &auth.FakeTokenProvider{
+				TokenError: errors.New(sensitiveDetail),
+			},
+		},
+	}
+
+	for name, provider := range testCases {
+		t.Run(name, func(t *testing.T) {
+			req, err := http.NewRequest("GET", "/git_askpass", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			aps := &Server{
+				Email:              "foo@bar.com",
+				CredentialProvider: provider,
+			}
+
+			rr := httptest.NewRecorder()
+			http.HandlerFunc(aps.GitAskPassHandler).ServeHTTP(rr, req)
+
+			if rr.Code != http.StatusInternalServerError {
+				t.Errorf("handler returned wrong status code: got %v want %v",
+					rr.Code, http.StatusInternalServerError)
+			}
+			body := rr.Body.String()
+			if strings.Contains(body, "secret-detail") || strings.Contains(body, "oauth2") {
+				t.Errorf("handler leaked error details in response body: %q", body)
+			}
+			if strings.TrimSpace(body) != fetchTokenErrorMessage {
+				t.Errorf("handler returned unexpected body: got %q want %q",
+					strings.TrimSpace(body), fetchTokenErrorMessage)
+			}
+			if strings.Contains(body, "password=") {
+				t.Errorf("handler returned credentials on error: %q", body)
+			}
+		})
 	}
 }
