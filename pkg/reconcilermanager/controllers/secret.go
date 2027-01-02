@@ -16,7 +16,13 @@ package controllers
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"maps"
+	"slices"
+	"strings"
 
 	"github.com/GoogleContainerTools/config-sync/pkg/api/configsync"
 	"github.com/GoogleContainerTools/config-sync/pkg/api/configsync/v1beta1"
@@ -209,6 +215,52 @@ func GetSecretKeys(ctx context.Context, c client.Client, sRef types.NamespacedNa
 // getSecret secret using provided namespace and name.
 func getSecret(ctx context.Context, c client.Client, sRef types.NamespacedName, secret *corev1.Secret) error {
 	return c.Get(ctx, sRef, secret)
+}
+
+// secretHashLength is the number of hex characters kept from each Secret's
+// HMAC. 64 bits is plenty to detect a change.
+const secretHashLength = 16
+
+// secretContentHash returns a truncated HMAC-SHA256 of the Secret's type and
+// data, keyed by the Secret's UID.
+//
+// The result is published as a pod template annotation, which anyone allowed to
+// view Deployments can read. A plain hash would let them confirm a guessed
+// credential offline. Keying the HMAC by the UID prevents that, because reading
+// the UID requires access to the Secret itself. Other metadata is excluded, so
+// only a content change or recreating the Secret alters the result.
+func secretContentHash(secret *corev1.Secret) string {
+	h := hmac.New(sha256.New, []byte(secret.UID))
+	h.Write([]byte(fmt.Sprintf("%d:%s", len(secret.Type), secret.Type)))
+	for _, key := range slices.Sorted(maps.Keys(secret.Data)) {
+		value := secret.Data[key]
+		h.Write([]byte(fmt.Sprintf("%d:%s%d:", len(key), key, len(value))))
+		h.Write(value)
+	}
+	return hex.EncodeToString(h.Sum(nil))[:secretHashLength]
+}
+
+// secretHashes returns the content hashes of the named Secrets in the given
+// namespace, joined by commas, for use as the AuthSecretHashAnnotationKey
+// annotation. Empty names are skipped.
+//
+// A missing Secret is an error rather than skipped. Otherwise a briefly deleted
+// Secret would drop its hash, change the pod template, and replace a working
+// reconciler with one that can't start.
+func (r *reconcilerBase) secretHashes(ctx context.Context, namespace string, names ...string) (string, error) {
+	var hashes []string
+	for _, name := range names {
+		if name == "" {
+			continue
+		}
+		key := client.ObjectKey{Namespace: namespace, Name: name}
+		secret := &corev1.Secret{}
+		if err := getSecret(ctx, r.client, key, secret); err != nil {
+			return "", NewObjectOperationErrorWithKey(err, secret, OperationGet, key)
+		}
+		hashes = append(hashes, secretContentHash(secret))
+	}
+	return strings.Join(hashes, ","), nil
 }
 
 // SkipForAuth returns true if the passed auth is either 'none' or 'gcenode',

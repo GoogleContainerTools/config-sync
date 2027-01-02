@@ -241,6 +241,13 @@ func (r *RepoSyncReconciler) upsertManagedObjects(ctx context.Context, reconcile
 		return fmt.Errorf("garbage collecting secrets: %w", err)
 	}
 
+	// Hash the user Secrets rather than the copies: they have the same type and
+	// data, and the user Secrets are what this reconcile just copied from.
+	secretHash, err := r.secretHashes(ctx, rs.Namespace, repoSyncAuthSecretNames(rs)...)
+	if err != nil {
+		return fmt.Errorf("hashing auth secrets: %w", err)
+	}
+
 	// Overwrite reconciler pod ServiceAccount.
 	var auth configsync.AuthType
 	var gcpSAEmail string
@@ -280,7 +287,7 @@ func (r *RepoSyncReconciler) upsertManagedObjects(ctx context.Context, reconcile
 	if err != nil {
 		return fmt.Errorf("populating container environment variables: %w", err)
 	}
-	mut := r.mutationsFor(ctx, rs, containerEnvs)
+	mut := r.mutationsFor(ctx, rs, containerEnvs, secretHash)
 
 	// Upsert Namespace reconciler deployment.
 	deployObj, op, err := r.upsertDeployment(ctx, reconcilerRef, labelMap, mut)
@@ -688,6 +695,32 @@ func (r *RepoSyncReconciler) mapAdmissionWebhookToRepoSyncs(ctx context.Context,
 		return r.requeueAllRSyncs(ctx, admissionWebhook)
 	}
 	return nil
+}
+
+// repoSyncAuthSecretNames returns the names of the auth and CA cert Secrets in
+// the RepoSync namespace that are copied for the reconciler. Unused entries are
+// empty.
+func repoSyncAuthSecretNames(rs *v1beta1.RepoSync) []string {
+	var auth configsync.AuthType
+	var secretName, caCertSecretName string
+	switch rs.Spec.SourceType {
+	case configsync.GitSource:
+		auth = rs.Spec.Auth
+		secretName = repoSyncGitSecretName(rs)
+		caCertSecretName = repoSyncGitCACertSecretName(rs)
+	case configsync.OciSource:
+		auth = rs.Spec.Oci.Auth
+		secretName = repoSyncOciSecretName(rs)
+		caCertSecretName = repoSyncOCICACertSecretName(rs)
+	case configsync.HelmSource:
+		auth = rs.Spec.Helm.Auth
+		secretName = repoSyncHelmSecretName(rs)
+		caCertSecretName = repoSyncHelmCACertSecretName(rs)
+	}
+	if SkipForAuth(auth) {
+		secretName = ""
+	}
+	return []string{secretName, caCertSecretName}
 }
 
 func repoSyncGitSecretName(rs *v1beta1.RepoSync) string {
@@ -1152,7 +1185,7 @@ func (r *RepoSyncReconciler) updateSyncStatus(ctx context.Context, rs *v1beta1.R
 	return updated, nil
 }
 
-func (r *RepoSyncReconciler) mutationsFor(ctx context.Context, rs *v1beta1.RepoSync, containerEnvs map[string][]corev1.EnvVar) mutateFn {
+func (r *RepoSyncReconciler) mutationsFor(ctx context.Context, rs *v1beta1.RepoSync, containerEnvs map[string][]corev1.EnvVar, secretHash string) mutateFn {
 	return func(obj client.Object) error {
 		d, ok := obj.(*appsv1.Deployment)
 		if !ok {
@@ -1189,6 +1222,12 @@ func (r *RepoSyncReconciler) mutationsFor(ctx context.Context, rs *v1beta1.RepoS
 				return nil
 			}
 			core.SetAnnotation(&d.Spec.Template, metadata.FleetWorkloadIdentityCredentials, creds)
+		}
+
+		// Roll the reconciler when its auth or CA cert Secret changes, because
+		// the containers read them only at startup.
+		if secretHash != "" {
+			core.SetAnnotation(&d.Spec.Template, metadata.AuthSecretHashAnnotationKey, secretHash)
 		}
 
 		// Add sync-generation label

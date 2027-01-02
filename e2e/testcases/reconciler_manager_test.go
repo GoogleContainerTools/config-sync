@@ -1291,3 +1291,62 @@ func TestReconcilerManagerRootSyncCRDMissing(t *testing.T) {
 	nt.Must(nt.WatchForAllSyncs())
 	nt.Must(nt.Validate(nsName1, "", &corev1.Namespace{}))
 }
+
+// TestReconcilerRestartsOnAuthSecretChange validates that changing the content
+// of the auth Secret used by a RootSync replaces the reconciler pod, because
+// the reconciler containers read the Secret only at startup.
+func TestReconcilerRestartsOnAuthSecretChange(t *testing.T) {
+	nt := nomostest.New(t, nomostesting.ACMController, ntopts.RequireLocalGitProvider)
+	reconcilerName := nomostest.DefaultRootReconcilerName
+	secretName := controllers.GitCredentialVolume
+
+	oldPod, err := nt.KubeClient.GetDeploymentPod(reconcilerName, configsync.ControllerNamespace, nt.DefaultWaitTimeout)
+	if err != nil {
+		nt.T.Fatal(err)
+	}
+	reconciler := &appsv1.Deployment{}
+	nt.Must(nt.KubeClient.Get(reconcilerName, configsync.ControllerNamespace, reconciler))
+	oldHash := reconciler.Spec.Template.Annotations[metadata.AuthSecretHashAnnotationKey]
+	if oldHash == "" {
+		nt.T.Fatalf("reconciler pod template is missing the %s annotation", metadata.AuthSecretHashAnnotationKey)
+	}
+
+	nt.T.Log("Rotate the auth Secret by adding a key the reconciler ignores")
+	secret := &corev1.Secret{}
+	nt.Must(nt.KubeClient.Get(secretName, configsync.ControllerNamespace, secret))
+	nt.MustMergePatch(secret, secretDataPatch("rotation", "1"))
+	nt.T.Cleanup(func() {
+		nt.MustMergePatch(secret, secretDataDeletePatch("rotation"))
+	})
+
+	nt.T.Log("Wait for the auth Secret hash on the reconciler pod template to change")
+	nt.Must(nt.Watcher.WatchObject(kinds.Deployment(), reconcilerName, configsync.ControllerNamespace,
+		testwatcher.WatchPredicates(func(o client.Object) error {
+			d, ok := o.(*appsv1.Deployment)
+			if !ok {
+				return testpredicates.WrongTypeErr(o, &appsv1.Deployment{})
+			}
+			if got := d.Spec.Template.Annotations[metadata.AuthSecretHashAnnotationKey]; got == oldHash {
+				return fmt.Errorf("annotation %s is still %q", metadata.AuthSecretHashAnnotationKey, got)
+			}
+			return nil
+		})))
+
+	nt.T.Log("Validate the reconciler pod was replaced and syncing continues")
+	// The Deployment status may not reflect the new pod template yet, so
+	// GetDeploymentPod can still return the old pod. Retry until it's replaced.
+	_, err = e2eretry.Retry(nt.DefaultWaitTimeout, func() error {
+		newPod, err := nt.KubeClient.GetDeploymentPod(reconcilerName, configsync.ControllerNamespace, 30*time.Second)
+		if err != nil {
+			return err
+		}
+		if newPod.UID == oldPod.UID {
+			return fmt.Errorf("reconciler pod %s was not replaced", oldPod.Name)
+		}
+		return nil
+	})
+	if err != nil {
+		nt.T.Fatal(err)
+	}
+	nt.Must(nt.WatchForAllSyncs())
+}

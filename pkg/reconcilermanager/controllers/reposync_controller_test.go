@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"reflect"
 	"strconv"
@@ -5189,8 +5190,18 @@ func validateDeployments(wants map[core.ID]*appsv1.Deployment, fakeDynamicClient
 			return fmt.Errorf("Unexpected Deployment Annotations found for %q: Diff (- want, + got): %v", id, diff)
 		}
 
-		// Compare Deployment Template Annotations.
-		if diff := cmp.Diff(want.Spec.Template.Annotations, got.Spec.Template.Annotations); diff != "" {
+		// Compare Deployment Template Annotations. The auth secret hash is
+		// only compared when the expected Deployment sets it, so tests that
+		// don't exercise Secret changes don't need to track Secret contents.
+		gotTemplateAnnotations := got.Spec.Template.Annotations
+		if _, ok := want.Spec.Template.Annotations[metadata.AuthSecretHashAnnotationKey]; !ok {
+			gotTemplateAnnotations = maps.Clone(gotTemplateAnnotations)
+			delete(gotTemplateAnnotations, metadata.AuthSecretHashAnnotationKey)
+			if len(gotTemplateAnnotations) == 0 {
+				gotTemplateAnnotations = nil
+			}
+		}
+		if diff := cmp.Diff(want.Spec.Template.Annotations, gotTemplateAnnotations); diff != "" {
 			return fmt.Errorf("Unexpected Template Annotations found for %q: Diff (- want, + got): %v", id, diff)
 		}
 
