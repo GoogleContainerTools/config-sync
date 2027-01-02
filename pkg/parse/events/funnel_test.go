@@ -386,6 +386,10 @@ func TestFunnel_Start(t *testing.T) {
 				startTime := fakeClock.Now()
 				stepIndex := 0
 				stepFunc = func() {
+					deadline := time.Now().Add(2 * time.Second)
+					for !fakeClock.HasWaiters() && time.Now().Before(deadline) {
+						time.Sleep(time.Millisecond)
+					}
 					if fakeClock.HasWaiters() {
 						offset := tc.steps[stepIndex]
 						t.Logf("Step %d", offset/1000/1000) // Nanos -> Millis
@@ -396,6 +400,10 @@ func TestFunnel_Start(t *testing.T) {
 			} else {
 				// Fixed step size
 				stepFunc = func() {
+					deadline := time.Now().Add(2 * time.Second)
+					for !fakeClock.HasWaiters() && time.Now().Before(deadline) {
+						time.Sleep(time.Millisecond)
+					}
 					if fakeClock.HasWaiters() {
 						t.Log("Step")
 						fakeClock.Step(tc.stepSize)
